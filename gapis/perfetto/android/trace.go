@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +51,18 @@ const (
 	perfettoTraceFile          = "/data/misc/perfetto-traces/gapis-trace"
 	renderStageVulkanLayerName = "VkRenderStagesProducer"
 	readInterval               = 100 * time.Millisecond
+
+	// ftraceEnableTracingFS is the post-Android 11 tracingfs path for the
+	// task_newtask probe Perfetto always enables when linux.ftrace is on.
+	ftraceEnableTracingFS = "/sys/kernel/tracing/events/task/task_newtask/enable"
+	// ftraceEnableDebugFS is the debugfs path used on Android 10 and below.
+	ftraceEnableDebugFS = "/sys/kernel/debug/tracing/events/task/task_newtask/enable"
+
+	ftraceReadyPollInterval = 20 * time.Millisecond
+	ftraceReadyTimeout      = 15 * time.Second
+	// Give up quickly when the enable node is not readable (permissions / missing
+	// path). A few probes are enough to distinguish that from a slow enable.
+	ftraceUnreadableProbeLimit = 3
 )
 
 type traceMode int
@@ -344,33 +357,14 @@ func (p *Process) captureWithClientApi(ctx context.Context, start task.Signal, s
 	// need to know when ftrace trace points are ready. This checks the node
 	// of the ftrace event task_newtask that is always enabled regardless of
 	// the user selection. Skip if ftrace is not enabled.
+	//
+	// Do not abort the capture if the enable node is unreadable or slow:
+	// many devices (especially unrooted user builds) cannot cat tracingfs,
+	// and the wait is only to avoid a short gap at the start of the trace.
 	if hasDataSourceEnabled(p.config, ftraceDataSourceName) {
-		sessionReadySignal, sessionReadyFunc := task.NewSignal()
-		timeout := false
+		readyCh := make(chan ftraceWaitOutcome, 1)
 		crash.Go(func() {
-			cnt := 0
-			fTraceFilePath := "/sys/kernel/tracing/events/task/task_newtask/enable"
-			// debugfs was deprecated in Android 11, and hence AGI must use the path
-			// to debugfs before Android 11.
-			if p.device.Instance().GetConfiguration().GetOS().GetAPIVersion() < 30 {
-				fTraceFilePath = "/sys/kernel/debug/tracing/events/task/task_newtask/enable"
-			}
-			for {
-				res, _ := p.device.Shell("cat", fTraceFilePath).Call(ctx)
-				if res == "1" {
-					sessionReadyFunc(ctx)
-					break
-				}
-				cnt += 1
-
-				// Give up after 1000 tries
-				if cnt == 1000 {
-					timeout = true
-					sessionReadyFunc(ctx)
-					break
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			readyCh <- p.pollFtraceReady(ctx)
 		})
 
 		select {
@@ -380,9 +374,17 @@ func (p *Process) captureWithClientApi(ctx context.Context, start task.Signal, s
 			} else {
 				return 0, errors.New("Trace sessions exited prematurely during setup")
 			}
-		case <-sessionReadySignal:
-			if timeout {
-				return 0, errors.New("Timed out in waiting for trace session ready")
+		case outcome := <-readyCh:
+			if task.Stopped(ctx) {
+				return 0, errors.New("Cancelled")
+			}
+			switch outcome {
+			case ftraceWaitReady:
+				log.I(ctx, "Ftrace session ready")
+			case ftraceWaitUnreadable:
+				log.W(ctx, "Cannot read ftrace enable node; starting trace without waiting for task_newtask")
+			case ftraceWaitTimeout:
+				log.W(ctx, "Timed out waiting for ftrace session ready; starting trace anyway")
 			}
 		case <-task.ShouldStop(ctx):
 			return 0, errors.New("Cancelled")
@@ -459,4 +461,83 @@ func (p *Process) captureWithClientApi(ctx context.Context, start task.Signal, s
 		atomic.StoreInt64(written, numWritten)
 	}
 	return numWritten, err
+}
+
+type ftraceWaitOutcome int
+
+const (
+	ftraceWaitReady ftraceWaitOutcome = iota
+	ftraceWaitUnreadable
+	ftraceWaitTimeout
+)
+
+// ftraceEnablePaths returns tracingfs/debugfs locations to probe for the
+// task_newtask enable node. The preferred path is first; the other is a
+// fallback because some devices keep debugfs after Android 11, and some
+// older images already expose tracingfs.
+func ftraceEnablePaths(apiVersion int32) []string {
+	if apiVersion < 30 {
+		return []string{ftraceEnableDebugFS, ftraceEnableTracingFS}
+	}
+	return []string{ftraceEnableTracingFS, ftraceEnableDebugFS}
+}
+
+func isFtraceEnabledValue(output string) bool {
+	return strings.TrimSpace(output) == "1"
+}
+
+func isFtraceReadableValue(output string) bool {
+	s := strings.TrimSpace(output)
+	return s == "0" || s == "1"
+}
+
+func (p *Process) pollFtraceReady(ctx context.Context) ftraceWaitOutcome {
+	apiVersion := int32(0)
+	if inst := p.device.Instance(); inst != nil && inst.GetConfiguration().GetOS() != nil {
+		apiVersion = inst.GetConfiguration().GetOS().GetAPIVersion()
+	}
+	paths := ftraceEnablePaths(apiVersion)
+	deadline := time.Now().Add(ftraceReadyTimeout)
+	sawReadable := false
+	unreadableProbes := 0
+
+	for {
+		if task.Stopped(ctx) {
+			return ftraceWaitTimeout
+		}
+
+		readableThisProbe := false
+		for _, path := range paths {
+			res, err := p.device.Shell("cat", path).Call(ctx)
+			if isFtraceEnabledValue(res) {
+				return ftraceWaitReady
+			}
+			if err == nil && isFtraceReadableValue(res) {
+				readableThisProbe = true
+				sawReadable = true
+			}
+		}
+
+		if !readableThisProbe {
+			unreadableProbes++
+			if !sawReadable && unreadableProbes >= ftraceUnreadableProbeLimit {
+				return ftraceWaitUnreadable
+			}
+		} else {
+			unreadableProbes = 0
+		}
+
+		if time.Now().After(deadline) {
+			if sawReadable {
+				return ftraceWaitTimeout
+			}
+			return ftraceWaitUnreadable
+		}
+
+		select {
+		case <-time.After(ftraceReadyPollInterval):
+		case <-task.ShouldStop(ctx):
+			return ftraceWaitTimeout
+		}
+	}
 }
