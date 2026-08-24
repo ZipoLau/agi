@@ -42,6 +42,7 @@ const (
 
 	perfettoProducerLauncher = "agi_launch_producer"
 	launcherPath             = "/data/local/tmp/agi_launch_producer"
+	producerLaunchTimeout    = 15 * time.Second
 )
 
 var ensureInstalledMutex sync.Mutex
@@ -220,8 +221,11 @@ func EnsurePerfettoProducerLaunched(ctx context.Context, d adb.Device) error {
 			launched(ctx)
 		}
 	})
-	if !signal.Wait(ctx) {
-		return task.StopReason(ctx)
+	if !signal.TryWait(ctx, producerLaunchTimeout) {
+		if task.Stopped(ctx) {
+			return task.StopReason(ctx)
+		}
+		return log.Errf(ctx, nil, "Timed out waiting for Perfetto producer to launch after %v", producerLaunchTimeout)
 	}
 
 	// TODO(b/148420473): Data sources are queried before gpu.counters is registered.
